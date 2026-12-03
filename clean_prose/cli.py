@@ -10,7 +10,13 @@ import sys
 from typing import TextIO
 
 from clean_prose.pipeline import DEFAULT_STAGES, PipelineStages, process_text
-from clean_prose.types import CleanProseReport, FormatArg, LangMode
+from clean_prose.types import (
+    DEFAULT_LINT_CONFIG,
+    CleanProseReport,
+    FormatArg,
+    LangMode,
+    LintConfig,
+)
 
 
 def compute_exit_code(
@@ -76,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Language classification mode (default: auto per-block detection).",
     )
     parser.add_argument(
+        "--em-dash-max-per-1k",
+        dest="em_dash_max_per_1k",
+        type=float,
+        default=DEFAULT_LINT_CONFIG.em_dash_max_per_1k,
+        help=(
+            "Advisory em-dash density ceiling per 1,000 prose words "
+            f"(default: {DEFAULT_LINT_CONFIG.em_dash_max_per_1k:g})."
+        ),
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -114,6 +130,11 @@ def main(
     output_path: Path | None = args.output
     file_args: list[str] = list(args.files) if args.files else ["-"]
 
+    if args.em_dash_max_per_1k < 0:
+        err_stream.write("error: --em-dash-max-per-1k must be non-negative.\n")
+        return 2
+    lint_config = LintConfig(em_dash_max_per_1k=args.em_dash_max_per_1k)
+
     if output_path is not None and len(file_args) > 1:
         err_stream.write("error: --output cannot be used with multiple input files.\n")
         return 2
@@ -138,6 +159,7 @@ def main(
             lang_mode=lang_mode,
             filename=source_path,
             stages=stages,
+            lint_config=lint_config,
         )
         code = compute_exit_code(report, fix=fix_mode, strict=strict_mode)
         if code != 0:

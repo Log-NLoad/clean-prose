@@ -10,6 +10,7 @@ Format = Literal["md", "html", "tex", "txt"]
 FormatArg = Literal["auto", "md", "html", "tex", "txt"]
 LangMode = Literal["auto", "fa", "en"]
 BlockLang = Literal["fa", "en", "neutral"]
+GapKind = Literal["none", "space", "zone"]
 
 
 class ZoneKind(str, Enum):
@@ -31,8 +32,68 @@ class Region:
     reason: str
     lang: BlockLang | None = None
     line: int = 1
+    block: int = 1
     in_callout: bool = False
     callout_prefix: str = ""
+    gap_before: GapKind = "none"
+
+
+@dataclass(frozen=True)
+class BulletHint:
+    """Structural bullet-item metadata extracted by the scanner for HTML/LaTeX lists."""
+
+    line: int
+    block: int
+    is_bold_leadin: bool
+    excerpt: str
+
+
+@dataclass(frozen=True)
+class ItalicHint:
+    """Structural italic-span metadata extracted by the scanner for HTML/LaTeX markup."""
+
+    line: int
+    block: int
+    excerpt: str
+    word_count: int
+
+
+@dataclass(frozen=True)
+class ProseHints:
+    """Markup-level prose hints computed once by the scanner without leaking Protected Zones."""
+
+    has_math: bool = False
+    bullets: tuple[BulletHint, ...] = ()
+    italic_spans: tuple[ItalicHint, ...] = ()
+
+
+DEFAULT_PROSE_HINTS = ProseHints()
+
+
+@dataclass(frozen=True)
+class LintConfig:
+    """Configurable thresholds for advisory Prose Lint and gloss coverage."""
+
+    meta_signpost_block_min: int = 2
+    meta_signpost_doc_min: int = 3
+    meta_signpost_doc_per_1k: float = 15.0
+    rather_than_min_count: int = 2
+    rather_than_max_per_1k: float = 2.5
+    em_dash_min_count: int = 3
+    em_dash_max_per_1k: float = 4.0
+    bold_leadin_min_count: int = 3
+    bold_leadin_max_ratio: float = 0.6
+    italic_min_spans: int = 4
+    italic_max_per_1k: float = 20.0
+    italic_max_word_ratio: float = 0.12
+    gloss_low_min_words_technical: int = 60
+    gloss_low_min_per_1k: float = 3.0
+    gloss_low_min_words_sparse: int = 250
+    gloss_clutter_min_count: int = 5
+    gloss_clutter_max_per_1k: float = 45.0
+
+
+DEFAULT_LINT_CONFIG = LintConfig()
 
 
 @dataclass(frozen=True)
@@ -42,6 +103,7 @@ class ScanResult:
     regions: tuple[Region, ...]
     scoped_to_main: bool
     detected_languages: tuple[str, ...]
+    prose_hints: ProseHints = DEFAULT_PROSE_HINTS
 
 
 @dataclass(frozen=True)

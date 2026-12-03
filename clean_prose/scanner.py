@@ -8,10 +8,15 @@ from pathlib import Path
 import re
 
 from clean_prose.types import (
+    DEFAULT_PROSE_HINTS,
     BlockLang,
+    BulletHint,
     Format,
     FormatArg,
+    GapKind,
+    ItalicHint,
     LangMode,
+    ProseHints,
     Region,
     ScanResult,
     ZoneKind,
@@ -139,6 +144,25 @@ _TEX_IGNORE_START_RE = re.compile(r"%\s*style:ignore-start\b[^\n]*", re.IGNORECA
 _TEX_IGNORE_END_RE = re.compile(r"%\s*(?:style:ignore-end|/style:ignore)\b[^\n]*", re.IGNORECASE)
 _TEX_IGNORE_NEXT_RE = re.compile(r"%\s*style:ignore-next-line\b[^\n]*", re.IGNORECASE)
 
+# Scanner-level structural prose-hint patterns (kept inside scanner per ADR-0001)
+_INLINE_HTML_TAG_RE = re.compile(
+    r"^<(/?)(?:span|em|i|strong|b|u|s|sub|sup|small|mark|abbr|bdi|bdo|a|cite|q|time|dfn|var|kbd|samp|wbr)\b",
+    re.IGNORECASE,
+)
+_HTML_TAG_TOKEN_RE = re.compile(
+    r"<(/?)([A-Za-z][A-Za-z0-9:-]*)(?:\s+[^<>\"']*(?:\"[^\"]*\"|'[^']*')?)*?\s*(/?)>",
+    re.DOTALL,
+)
+_TEX_INLINE_CMD_RE = re.compile(
+    r"^\\(?:emph|textit|textbf|textsc|textrm|textsf|underline|text)\b"
+)
+_TEX_TOKEN_RE = re.compile(
+    r"\\begin\{[^}]+\}|\\end\{[^}]+\}|\\[A-Za-z@]+\*?|\{|\}"
+)
+_HINT_WORD_RE = re.compile(
+    r"[\u0621-\u06FF0-9A-Za-z]+(?:[\u200C'-][\u0621-\u06FF0-9A-Za-z]+)*"
+)
+
 
 @dataclass
 class _DraftRegion:
@@ -214,17 +238,30 @@ class _RegionBuilder:
             )
         )
 
-    def finalize(self, *, lang_mode: LangMode, scoped_to_main: bool) -> ScanResult:
+    def finalize(
+        self,
+        *,
+        doc_format: Format,
+        lang_mode: LangMode,
+        scoped_to_main: bool,
+    ) -> ScanResult:
         if not self.text:
-            return ScanResult(regions=(), scoped_to_main=scoped_to_main, detected_languages=())
+            return ScanResult(
+                regions=(),
+                scoped_to_main=scoped_to_main,
+                detected_languages=(),
+                prose_hints=DEFAULT_PROSE_HINTS,
+            )
 
         block_lang_map = _classify_blocks(self.text, self.drafts, lang_mode=lang_mode)
         detected: set[str] = set()
         regions: list[Region] = []
+        pending_gap: dict[int, GapKind] = {}
 
         for draft in self.drafts:
             slice_text = self.text[draft.start : draft.end]
             lang: BlockLang | None = None
+            gap_before: GapKind = "none"
             if draft.kind is ZoneKind.PROSE:
                 if draft.reason == "html_comment" or not slice_text.strip():
                     lang = "neutral"
@@ -234,6 +271,14 @@ class _RegionBuilder:
                         _has_script_signal(slice_text) or lang_mode != "auto"
                     ):
                         detected.add(lang)
+                if draft.reason not in ("html_comment", "md_callout_hr"):
+                    gap_before = pending_gap.pop(draft.block_id, "none")
+            else:
+                gap = _classify_non_prose_gap(draft.kind, draft.reason, slice_text)
+                prev_gap = pending_gap.get(draft.block_id, "none")
+                if gap == "zone" or (gap == "space" and prev_gap == "none"):
+                    pending_gap[draft.block_id] = gap
+
             regions.append(
                 Region(
                     kind=draft.kind,
@@ -243,15 +288,20 @@ class _RegionBuilder:
                     reason=draft.reason,
                     lang=lang,
                     line=self.line_of(draft.start),
+                    block=draft.block_id + 1,
                     in_callout=draft.in_callout,
                     callout_prefix=draft.callout_prefix,
+                    gap_before=gap_before,
                 )
             )
 
+        region_tuple = tuple(regions)
+        hints = _extract_prose_hints(region_tuple, doc_format=doc_format)
         return ScanResult(
-            regions=tuple(regions),
+            regions=region_tuple,
             scoped_to_main=scoped_to_main,
             detected_languages=tuple(sorted(detected)),
+            prose_hints=hints,
         )
 
 
@@ -319,18 +369,20 @@ def scan_document(
     builder = _RegionBuilder(text)
     if doc_format == "md":
         _scan_markdown(text, builder)
-        return builder.finalize(lang_mode=lang_mode, scoped_to_main=False)
+        return builder.finalize(doc_format="md", lang_mode=lang_mode, scoped_to_main=False)
     if doc_format == "html":
         scoped_to_main = _scan_html(text, builder)
-        return builder.finalize(lang_mode=lang_mode, scoped_to_main=scoped_to_main)
+        return builder.finalize(
+            doc_format="html", lang_mode=lang_mode, scoped_to_main=scoped_to_main
+        )
     if doc_format == "tex":
         _scan_latex(text, builder)
-        return builder.finalize(lang_mode=lang_mode, scoped_to_main=False)
+        return builder.finalize(doc_format="tex", lang_mode=lang_mode, scoped_to_main=False)
 
     _scan_plain_text_range(
         text, 0, len(text), builder, reason="prose", math_prefix="", split_paragraphs=True
     )
-    return builder.finalize(lang_mode=lang_mode, scoped_to_main=False)
+    return builder.finalize(doc_format="txt", lang_mode=lang_mode, scoped_to_main=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1581,3 +1633,275 @@ def _scan_latex_body(text: str, start: int, end: int, builder: _RegionBuilder) -
         pos += 1
 
     flush_prose(end)
+
+
+# ---------------------------------------------------------------------------
+# Scanner-Level Structural Prose Hints (ADR-0001 single-scanner zone boundary)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _HtmlItemState:
+    line: int
+    block: int
+    first_seen: bool = False
+    in_bold: bool = False
+    bold_done: bool = False
+    has_trailing: bool = False
+    parts: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.parts is None:
+            self.parts = []
+
+
+@dataclass
+class _HtmlItalicState:
+    line: int
+    block: int
+    parts: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.parts is None:
+            self.parts = []
+
+
+@dataclass
+class _TexItemState:
+    line: int
+    block: int
+    first_seen: bool = False
+    await_bold_brace: bool = False
+    bold_depth: int = 0
+    bold_done: bool = False
+    has_trailing: bool = False
+    parts: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.parts is None:
+            self.parts = []
+
+
+def _classify_non_prose_gap(kind: ZoneKind, reason: str, text: str) -> GapKind:
+    if reason == "md_callout_marker":
+        return "none"
+    if reason == "html_tag":
+        tags = list(_HTML_TAG_TOKEN_RE.finditer(text))
+        if tags and all(_INLINE_HTML_TAG_RE.match(m.group(0)) for m in tags):
+            return "none"
+        return "space"
+    if reason == "latex_command":
+        tokens = [m.group(0) for m in _TEX_TOKEN_RE.finditer(text)]
+        if tokens and all(
+            tok in ("{", "}") or _TEX_INLINE_CMD_RE.match(tok) for tok in tokens
+        ):
+            return "none"
+        return "zone"
+    if kind is ZoneKind.MATH or kind is ZoneKind.PROTECTED:
+        return "zone"
+    return "space"
+
+
+def _extract_prose_hints(
+    regions: tuple[Region, ...],
+    *,
+    doc_format: Format,
+) -> ProseHints:
+    has_math = any(r.kind is ZoneKind.MATH for r in regions)
+    if doc_format == "html":
+        bullets, italics = _extract_html_hints(regions)
+        return ProseHints(has_math=has_math, bullets=bullets, italic_spans=italics)
+    if doc_format == "tex":
+        bullets, italics = _extract_tex_hints(regions)
+        return ProseHints(has_math=has_math, bullets=bullets, italic_spans=italics)
+    return ProseHints(has_math=has_math)
+
+
+def _extract_html_hints(
+    regions: tuple[Region, ...],
+) -> tuple[tuple[BulletHint, ...], tuple[ItalicHint, ...]]:
+    bullets: list[BulletHint] = []
+    italics: list[ItalicHint] = []
+    li_stack: list[_HtmlItemState] = []
+    em_stack: list[_HtmlItalicState] = []
+
+    for region in regions:
+        if region.reason == "html_tag":
+            for tm in _HTML_TAG_TOKEN_RE.finditer(region.text):
+                closing = bool(tm.group(1))
+                tag = tm.group(2).lower()
+                self_closing = bool(tm.group(3))
+                if self_closing:
+                    continue
+                tag_line = region.line + region.text.count("\n", 0, tm.start())
+                if tag == "li":
+                    if not closing:
+                        li_stack.append(_HtmlItemState(line=tag_line, block=region.block))
+                    elif li_stack:
+                        item = li_stack.pop()
+                        assert item.parts is not None
+                        excerpt = " ".join("".join(item.parts).split())[:60]
+                        bullets.append(
+                            BulletHint(
+                                line=item.line,
+                                block=item.block,
+                                is_bold_leadin=item.bold_done and item.has_trailing,
+                                excerpt=excerpt,
+                            )
+                        )
+                elif tag in ("strong", "b") and li_stack:
+                    top_li = li_stack[-1]
+                    if not closing and not top_li.first_seen:
+                        top_li.first_seen = True
+                        top_li.in_bold = True
+                    elif closing and top_li.in_bold:
+                        top_li.in_bold = False
+                        top_li.bold_done = True
+                elif tag in ("em", "i"):
+                    if not closing:
+                        em_stack.append(_HtmlItalicState(line=tag_line, block=region.block))
+                    elif em_stack:
+                        em = em_stack.pop()
+                        assert em.parts is not None
+                        inner = " ".join("".join(em.parts).split())
+                        wc = len(_HINT_WORD_RE.findall(inner))
+                        if wc > 0:
+                            italics.append(
+                                ItalicHint(
+                                    line=em.line,
+                                    block=em.block,
+                                    excerpt=inner,
+                                    word_count=wc,
+                                )
+                            )
+            continue
+
+        is_prose = region.kind is ZoneKind.PROSE and region.reason not in (
+            "html_comment",
+            "md_callout_hr",
+        )
+        if li_stack:
+            top_li = li_stack[-1]
+            if is_prose and region.text.strip():
+                assert top_li.parts is not None
+                if top_li.in_bold:
+                    top_li.parts.append(region.text)
+                elif top_li.bold_done:
+                    top_li.has_trailing = True
+                    top_li.parts.append(region.text)
+                else:
+                    top_li.first_seen = True
+            elif top_li.bold_done and region.kind is ZoneKind.MATH:
+                top_li.has_trailing = True
+
+        if em_stack and is_prose:
+            top_em = em_stack[-1]
+            assert top_em.parts is not None
+            top_em.parts.append(region.text)
+
+    return tuple(bullets), tuple(italics)
+
+
+def _extract_tex_hints(
+    regions: tuple[Region, ...],
+) -> tuple[tuple[BulletHint, ...], tuple[ItalicHint, ...]]:
+    bullets: list[BulletHint] = []
+    italics: list[ItalicHint] = []
+    item: _TexItemState | None = None
+    em_await_brace = False
+    em_depth = 0
+    em_line = 1
+    em_block = 1
+    em_parts: list[str] = []
+
+    def flush_item() -> None:
+        nonlocal item
+        if item is None:
+            return
+        assert item.parts is not None
+        excerpt = " ".join("".join(item.parts).split())[:60]
+        bullets.append(
+            BulletHint(
+                line=item.line,
+                block=item.block,
+                is_bold_leadin=item.bold_done and item.has_trailing,
+                excerpt=excerpt,
+            )
+        )
+        item = None
+
+    for region in regions:
+        if region.reason == "latex_command":
+            for tm in _TEX_TOKEN_RE.finditer(region.text):
+                cmd = tm.group(0)
+                tok_line = region.line + region.text.count("\n", 0, tm.start())
+                if cmd == "\\item":
+                    flush_item()
+                    item = _TexItemState(line=tok_line, block=region.block)
+                    continue
+                if cmd in ("\\end{itemize}", "\\end{enumerate}", "\\end{description}"):
+                    flush_item()
+                    continue
+                if cmd in ("\\emph", "\\textit") and em_depth == 0:
+                    em_await_brace = True
+                    em_line = tok_line
+                    em_block = region.block
+                    em_parts = []
+                    continue
+                if cmd == "\\textbf" and item is not None and not item.first_seen:
+                    item.first_seen = True
+                    item.await_bold_brace = True
+                    continue
+                if cmd == "{":
+                    if em_await_brace:
+                        em_await_brace = False
+                        em_depth = 1
+                    elif em_depth > 0:
+                        em_depth += 1
+                    if item is not None:
+                        if item.await_bold_brace:
+                            item.await_bold_brace = False
+                            item.bold_depth = 1
+                        elif item.bold_depth > 0:
+                            item.bold_depth += 1
+                    continue
+                if cmd == "}":
+                    if em_depth > 0:
+                        em_depth -= 1
+                        if em_depth == 0:
+                            inner = " ".join("".join(em_parts).split())
+                            wc = len(_HINT_WORD_RE.findall(inner))
+                            if wc > 0:
+                                italics.append(
+                                    ItalicHint(
+                                        line=em_line,
+                                        block=em_block,
+                                        excerpt=inner,
+                                        word_count=wc,
+                                    )
+                                )
+                    if item is not None and item.bold_depth > 0:
+                        item.bold_depth -= 1
+                        if item.bold_depth == 0:
+                            item.bold_done = True
+                    continue
+            continue
+
+        if item is not None:
+            if region.kind is ZoneKind.PROSE and region.text.strip():
+                assert item.parts is not None
+                if item.bold_depth > 0:
+                    item.parts.append(region.text)
+                elif item.bold_done:
+                    item.has_trailing = True
+                    item.parts.append(region.text)
+                else:
+                    item.first_seen = True
+            elif item.bold_done and region.kind is ZoneKind.MATH:
+                item.has_trailing = True
+
+        if em_depth > 0 and region.kind is ZoneKind.PROSE:
+            em_parts.append(region.text)
+
+    flush_item()
+    return tuple(bullets), tuple(italics)

@@ -15,12 +15,14 @@ from clean_prose.rules import (
 )
 from clean_prose.scanner import resolve_format, scan_document
 from clean_prose.types import (
+    DEFAULT_LINT_CONFIG,
     CleanProseReport,
     Diagnostic,
     Format,
     FormatArg,
     GlossSummary,
     LangMode,
+    LintConfig,
     Region,
     SurfaceDiff,
     ZoneKind,
@@ -50,6 +52,7 @@ def process_text(
     lang_mode: LangMode = "auto",
     filename: str | Path | None = None,
     stages: PipelineStages = DEFAULT_STAGES,
+    lint_config: LintConfig = DEFAULT_LINT_CONFIG,
 ) -> tuple[str, CleanProseReport]:
     """Run zone-protected Surface Normalization and advisory Prose Lint on text.
 
@@ -104,11 +107,20 @@ def process_text(
         for r in post_scan.regions
         if r.kind is ZoneKind.PROSE and r.reason not in ("html_comment", "md_callout_hr")
     )
-    warnings_list, gloss_summary = stages.prose_linter(
-        prose_regions,
-        doc_format=resolved_format,
-        lang_mode=lang_mode,
-    )
+    if stages.prose_linter is lint_prose:
+        warnings_list, gloss_summary = lint_prose(
+            prose_regions,
+            doc_format=resolved_format,
+            lang_mode=lang_mode,
+            hints=post_scan.prose_hints,
+            config=lint_config,
+        )
+    else:
+        warnings_list, gloss_summary = stages.prose_linter(
+            prose_regions,
+            doc_format=resolved_format,
+            lang_mode=lang_mode,
+        )
 
     report = CleanProseReport(
         format=resolved_format,
