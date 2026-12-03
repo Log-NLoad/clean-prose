@@ -48,6 +48,7 @@ _NESTED_QUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]*>")
 _PLAIN_QUOTE_RE = re.compile(r"^[ \t]{0,3}>")
 _REF_LINK_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]+\S+.*(?:\r?\n|\Z)")
 _MD_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]")
+_MD_CALLOUT_HR_RE = re.compile(r"^[ \t]{0,3}-(?:[ \t]*-){2,}[ \t]*$")
 _MD_BLOCK_START_RE = re.compile(r"^[ \t]{0,3}(?:#{1,6}[ \t]|[-*+][ \t]|\d+[.)][ \t]|\|)")
 
 # Ignore directive patterns
@@ -829,6 +830,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
         )
     builder.next_block()
     pos = header_end
+    prev_was_break = True
 
     while pos < n:
         end = _line_end(text, pos)
@@ -839,6 +841,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
         if _NESTED_QUOTE_RE.match(line):
             builder.add(ZoneKind.PROTECTED, pos, end, "md_blockquote")
             builder.next_block()
+            prev_was_break = True
             pos = end
             continue
 
@@ -855,6 +858,18 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                 in_callout=True, callout_prefix=callout_pfx,
             )
             builder.next_block()
+            prev_was_break = True
+            pos = end
+            continue
+
+        # Standalone decorative `> ---` divider inside callout (never a Setext underline)
+        if prev_was_break and _MD_CALLOUT_HR_RE.match(body_line.rstrip("\r\n")):
+            builder.add(
+                ZoneKind.PROSE, pos, end, "md_callout_hr",
+                in_callout=True, callout_prefix=callout_pfx,
+            )
+            builder.next_block()
+            prev_was_break = True
             pos = end
             continue
 
@@ -868,6 +883,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                     in_callout=True, callout_prefix=callout_pfx,
                 )
                 builder.next_block()
+                prev_was_break = True
                 pos = ign_end
                 continue
 
@@ -880,6 +896,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                 in_callout=True, callout_prefix=callout_pfx,
             )
             builder.next_block()
+            prev_was_break = True
             pos = fence_end
             continue
 
@@ -903,6 +920,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                         text, math_end, tail_end, builder,
                         reason="callout_prose", in_callout=True, callout_prefix=callout_pfx,
                     )
+                prev_was_break = True
                 pos = tail_end
                 continue
 
@@ -930,6 +948,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                         in_callout=True, callout_prefix=callout_pfx,
                     )
                 builder.next_block()
+                prev_was_break = True
                 pos = tail_end
                 continue
 
@@ -940,6 +959,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
                 in_callout=True, callout_prefix=callout_pfx,
             )
             builder.next_block()
+            prev_was_break = True
             pos = end
             continue
 
@@ -956,6 +976,7 @@ def _consume_obsidian_callout(text: str, start: int, builder: _RegionBuilder) ->
         )
         if is_heading:
             builder.next_block()
+        prev_was_break = is_heading
         pos = end
 
     builder.next_block()

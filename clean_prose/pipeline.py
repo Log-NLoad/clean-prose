@@ -11,6 +11,7 @@ from clean_prose.rules import (
     normalize_math_span,
     normalize_persian_prose,
     normalize_structural_region,
+    normalize_structural_regions,
 )
 from clean_prose.scanner import resolve_format, scan_document
 from clean_prose.types import (
@@ -60,8 +61,24 @@ def process_text(
     pieces: list[str] = []
     diffs: list[SurfaceDiff] = []
 
-    for region in scan.regions:
-        updated = _apply_surface_stages(region, resolved_format, stages)
+    use_default_structural = (
+        stages.structural_normalizer is normalize_structural_region
+    )
+    structural_outputs = (
+        normalize_structural_regions(scan.regions, doc_format=resolved_format)
+        if use_default_structural
+        else None
+    )
+
+    for idx, region in enumerate(scan.regions):
+        updated = _apply_surface_stages(
+            region,
+            resolved_format,
+            stages,
+            structural_override=(
+                structural_outputs[idx] if structural_outputs is not None else None
+            ),
+        )
         pieces.append(updated)
         if updated != region.text:
             diffs.append(
@@ -85,7 +102,7 @@ def process_text(
     prose_regions: tuple[Region, ...] = tuple(
         r
         for r in post_scan.regions
-        if r.kind is ZoneKind.PROSE and r.reason != "html_comment"
+        if r.kind is ZoneKind.PROSE and r.reason not in ("html_comment", "md_callout_hr")
     )
     warnings_list, gloss_summary = stages.prose_linter(
         prose_regions,
@@ -112,6 +129,8 @@ def _apply_surface_stages(
     region: Region,
     doc_format: Format,
     stages: PipelineStages,
+    *,
+    structural_override: str | None = None,
 ) -> str:
     """Enforce strict zone isolation before invoking any Surface Normalization stage."""
     if region.kind is ZoneKind.PROTECTED:
@@ -122,8 +141,12 @@ def _apply_surface_stages(
             region.text, region=region, doc_format=doc_format
         )
 
-    out = stages.structural_normalizer(
-        region.text, region=region, doc_format=doc_format
+    out = (
+        structural_override
+        if structural_override is not None
+        else stages.structural_normalizer(
+            region.text, region=region, doc_format=doc_format
+        )
     )
     if region.lang == "fa":
         out = stages.persian_normalizer(out, region=region, doc_format=doc_format)
