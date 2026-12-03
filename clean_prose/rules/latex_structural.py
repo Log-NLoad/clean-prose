@@ -932,9 +932,18 @@ def _normalize_markdown_headings(buf: _RegionBuffer) -> None:
             anchor -= 1
         if anchor >= 0:
             if buf.is_editable_prose(anchor, allow_callout=False):
+                blank_slot = None
                 for k in range(anchor + 1, start_idx):
-                    buf.texts[k] = ""
-                buf.texts[anchor] = buf.texts[anchor].rstrip(" \t\r\n") + "\n\n"
+                    if buf.is_editable_prose(k, allow_callout=False):
+                        if blank_slot is None:
+                            blank_slot = k
+                        else:
+                            buf.texts[k] = ""
+                if blank_slot is not None:
+                    buf.texts[anchor] = buf.texts[anchor].rstrip(" \t\r\n") + "\n"
+                    buf.texts[blank_slot] = "\n"
+                else:
+                    buf.texts[anchor] = buf.texts[anchor].rstrip(" \t\r\n") + "\n\n"
             else:
                 need = max(0, 2 - _count_trailing_newlines(buf.texts[anchor]))
                 blank_slot: int | None = None
